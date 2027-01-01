@@ -1,17 +1,20 @@
 import base64
 import io
 import os
-from typing import Dict
+import tempfile
+from pathlib import Path
+from typing import Dict, Optional
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from gradio_client import Client, handle_file
 from PIL import Image
 
 load_dotenv()
 
-app = FastAPI(title="Saaj Cutout Proxy", version="1.0.0")
+app = FastAPI(title="Saaj Cutout & Try-On Proxy", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -22,6 +25,10 @@ app.add_middleware(
 
 POOF_API_KEY = os.getenv("POOF_API_KEY", "").strip()
 POOF_ENDPOINT = os.getenv("POOF_ENDPOINT", "https://api.poof.bg/v1/remove")
+HF_TOKEN = os.getenv("HF_TOKEN", "").strip() or None
+IDM_VTON_SPACE = os.getenv("IDM_VTON_SPACE", "yisol/IDM-VTON")
+
+ASSETS_DIR = Path(__file__).parent / "assets"
 
 
 def compute_anchors(png_bytes: bytes) -> Dict[str, float]:
@@ -92,3 +99,67 @@ async def cutout_garment(file: UploadFile = File(...)):
         "anchors": anchors,
         "provider": "poof-bg",
     }
+
+
+def _run_idm_vton(client: Client, person_path: str, garment_path: str, description: str) -> str:
+    """Call yisol/IDM-VTON Gradio Space and return the local output image path."""
+    result = client.predict(
+        dict={"background": handle_file(person_path), "layers": [], "composite": None},
+        garm_img=handle_file(garment_path),
+        garment_des=description,
+        is_checked=True,
+        is_checked_crop=False,
+        denoise_steps=30,
+        seed=42,
+        api_name="/tryon",
+    )
+    return result[0]
+
+
+@app.post("/tryon")
+def tryon_outfit(
+    gender: str = Form("male"),
+    upper: UploadFile = File(...),
+    lower: Optional[UploadFile] = File(None),
+    upper_desc: str = Form("shirt"),
+    lower_desc: str = Form("trousers"),
+):
+    base_name = "female_base.png" if gender.strip().lower().startswith("f") else "male_base.png"
+    base_path = ASSETS_DIR / base_name
+    if not base_path.exists():
+        raise HTTPException(
+            status_code=503,
+            detail=f"Missing base mannequin asset: assets/{base_name}",
+        )
+
+    upper_bytes = upper.file.read()
+    lower_bytes = lower.file.read() if lower is not None else None
+    if not upper_bytes:
+        raise HTTPException(status_code=400, detail="Upper garment image is required.")
+
+    try:
+        client = Client(IDM_VTON_SPACE, hf_token=HF_TOKEN)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            upper_path = os.path.join(tmpdir, "upper.png")
+            with open(upper_path, "wb") as f:
+                f.write(upper_bytes)
+
+            # Pass 1: Fit upper garment onto base mannequin
+            current_person = _run_idm_vton(client, str(base_path), upper_path, upper_desc)
+
+            # Pass 2 (optional): Fit lower garment onto result of Pass 1
+            if lower_bytes:
+                lower_path = os.path.join(tmpdir, "lower.png")
+                with open(lower_path, "wb") as f:
+                    f.write(lower_bytes)
+                current_person = _run_idm_vton(client, current_person, lower_path, lower_desc)
+
+            with open(current_person, "rb") as out_f:
+                out_bytes = out_f.read()
+
+        return {
+            "tryon_png_base64": base64.b64encode(out_bytes).decode("ascii"),
+            "provider": "idm-vton",
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Try-on generation failed: {exc}")
